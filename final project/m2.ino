@@ -37,6 +37,10 @@ HardwareSerial sim800(2);
 #define PUBLISH_INTERVAL_MS 1000
 #define QUEUE_FILE "/queue.log"
 
+// ---------- STATUS SIGNAL ----------
+#define BUZZER_PIN 27
+#define STATUS_LED 2
+
 // ---- Certs (paste your real ones) ----
 static const char AWS_ROOT_CA[] PROGMEM = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -421,7 +425,21 @@ static String buildJson() {
 
 uint32_t lastPublish = 0;
 
+void publishSignal() {
+  digitalWrite(STATUS_LED, HIGH);
+  tone(BUZZER_PIN, 2500);
+  delay(80);
+  noTone(BUZZER_PIN);
+  digitalWrite(STATUS_LED, LOW);
+}
+
 void setup() {
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(STATUS_LED, OUTPUT);
+
+  // Power ON indicator
+  digitalWrite(STATUS_LED, HIGH);
+
   Serial.begin(115200);
   delay(600);
 
@@ -444,6 +462,9 @@ void setup() {
   // Wi-Fi + AWS
   connectWiFi();
   connectAWS();
+
+  // Initialization finished
+  digitalWrite(STATUS_LED, LOW);
 
   // Sync time from SIM (best-effort)
   epochAtSync = getEpochFromSIM800L();
@@ -489,6 +510,7 @@ void loop() {
     bool ok = mqtt.publish(AWS_TOPIC, payload.c_str());
     if (ok) {
       Serial.println("☁️ Published batch");
+      publishSignal();
       replayQueueIfAny(); // try to drain backlog
     } else {
       Serial.println("❌ Publish failed -> queued to SD");

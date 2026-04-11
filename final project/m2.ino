@@ -5,6 +5,9 @@
 #include <SD.h>
 #include <SPI.h>
 #include <math.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+Preferences prefs;
 
 // ---------- WIFI ----------
 #define WIFI_SSID "Iphone"
@@ -14,6 +17,14 @@
 #define AWS_ENDPOINT "a2mlrmhn7n3wcj-ats.iot.eu-north-1.amazonaws.com"
 #define AWS_PORT 8883
 #define AWS_TOPIC "heycarb/vacum_blower/001"
+
+//---------config/request topics (not used in this example, but you can extend to support dynamic config)---------
+#define CONFIG_TOPIC "sensor/config/M2"
+#define REQUEST_TOPIC "sensor/request/M2"
+
+// take config loop intervals
+#define CONFIG_REFRESH_INTERVAL 60000  // 1 minute
+uint32_t lastConfigRequest = 0;
 
 // ---------- UART from M1 ----------
 HardwareSerial uartLink(1);
@@ -40,6 +51,61 @@ HardwareSerial sim800(2);
 // ---------- STATUS SIGNAL ----------
 #define BUZZER_PIN 27
 #define STATUS_LED 2
+
+//wifi retry
+uint32_t lastWifiAttempt = 0;
+#define WIFI_RETRY_INTERVAL 10000  // 10 sec
+
+// ---------- CONFIG (thresholds, phone numbers, etc) ----------
+#define MAX_THRESHOLDS 20
+#define MAX_PHONES 5
+
+// ---------- SMS QUEUE ----------
+#define SMS_QUEUE_SIZE 20
+
+
+uint32_t lastSMSSent = 0;
+
+#define ALERT_COOLDOWN_MS 60000  // 1 minute
+uint32_t lastAlertTime[MAX_NODES + 1][6] = {0};
+bool alertActive[MAX_NODES + 1][6] = {false};
+
+struct Threshold {
+  int sub;
+  int sensor;
+  float upper;
+  float lower;
+  String key;
+  String unit;
+};
+
+Threshold thresholds[MAX_THRESHOLDS];
+int thresholdCount = 0;
+
+String phones[MAX_PHONES];
+int phoneCount = 0;
+
+struct SMSItem {
+  String number;
+  String message;
+};
+
+SMSItem smsQueue[SMS_QUEUE_SIZE];
+int smsHead = 0;
+int smsTail = 0;
+
+void enqueueSMS(String number, String message) {
+  int next = (smsTail + 1) % SMS_QUEUE_SIZE;
+
+  if (next == smsHead) {
+    Serial.println("⚠️ SMS queue full");
+    return;
+  }
+
+  smsQueue[smsTail].number = number;
+  smsQueue[smsTail].message = message;
+  smsTail = next;
+}
 
 // ---- Certs (paste your real ones) ----
 static const char AWS_ROOT_CA[] PROGMEM = R"EOF(
@@ -137,6 +203,8 @@ NodeStatus nodes[MAX_NODES + 1];
 WiFiClientSecure net;
 PubSubClient mqtt(net);
 
+void mqttCallback(char* topic, byte* payload, unsigned int length);
+
 // ---------- CRC16 ----------
 static uint16_t crc16_ccitt(const uint8_t* data, size_t len) {
   uint16_t crc = 0xFFFF;
@@ -167,11 +235,31 @@ static void connectAWS() {
   net.setPrivateKey(AWS_PRIVATE_KEY);
 
   mqtt.setServer(AWS_ENDPOINT, AWS_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(2048);
 
   Serial.print("AWS connecting");
+
   while (!mqtt.connected()) {
     if (mqtt.connect("M2_PUBLISHER")) {
       Serial.println("\n✅ AWS connected");
+
+      if (mqtt.subscribe(CONFIG_TOPIC)) {
+        Serial.println("📡 Subscribed OK");
+      } else {
+        Serial.println("❌ Subscribe failed");
+      }
+
+      delay(500);
+
+      mqtt.publish(REQUEST_TOPIC, "{\"machine_id\":\"M2\"}");
+      Serial.println("📤 Requested config");
+
+      for (int i = 0; i < 10; i++) {
+        mqtt.loop();
+        delay(100);
+      }
+
     } else {
       Serial.print(".");
       delay(1000);
@@ -433,6 +521,217 @@ void publishSignal() {
   digitalWrite(STATUS_LED, LOW);
 }
 
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+
+  // ✅ FILTER ONLY CONFIG TOPIC
+  if (String(topic) != CONFIG_TOPIC) {
+    Serial.println("⚠️ Ignored unknown topic");
+    return;
+  }
+
+  Serial.print("📩 Message arrived on topic: ");
+  Serial.println(topic);
+
+  String msg;
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)payload[i];
+  }
+
+  Serial.println("Payload:");
+  Serial.println(msg);
+
+  StaticJsonDocument<2048> doc;
+
+DeserializationError err = deserializeJson(doc, msg);
+if (err) {
+  Serial.println("❌ JSON parse failed");
+  return;
+}
+
+// Clear old
+thresholdCount = 0;
+phoneCount = 0;
+
+// Thresholds
+for (JsonObject t : doc["thresholds"].as<JsonArray>()) {
+  if (thresholdCount >= MAX_THRESHOLDS) break;
+
+  thresholds[thresholdCount].sub = t["sub_unit_id"];
+  thresholds[thresholdCount].sensor = t["sensor_id"];
+  thresholds[thresholdCount].upper = t["upper_limit"];
+  thresholds[thresholdCount].lower = t["lower_limit"];
+  thresholds[thresholdCount].key = (const char*)t["sensor_key"];
+  thresholds[thresholdCount].unit = (const char*)t["unit"];
+
+  thresholdCount++;
+}
+
+// Phones
+for (const char* p : doc["phones"].as<JsonArray>()) {
+  if (phoneCount >= MAX_PHONES) break;
+  phones[phoneCount++] = String(p);
+}
+
+Serial.printf("✅ Config updated: %d thresholds, %d phones\n", thresholdCount, phoneCount);
+
+// Save to flash
+saveConfig();
+}
+
+void saveConfig() {
+  prefs.begin("config", false);
+  prefs.clear(); // clear old config to avoid stale entries if counts decrease
+
+  prefs.putInt("tCount", thresholdCount);
+  for (int i = 0; i < thresholdCount; i++) {
+    prefs.putInt(("sub" + String(i)).c_str(), thresholds[i].sub);
+    prefs.putInt(("sen" + String(i)).c_str(), thresholds[i].sensor);
+    prefs.putFloat(("up" + String(i)).c_str(), thresholds[i].upper);
+    prefs.putFloat(("low" + String(i)).c_str(), thresholds[i].lower);
+    prefs.putString(("key" + String(i)).c_str(), thresholds[i].key);
+    prefs.putString(("unit" + String(i)).c_str(), thresholds[i].unit);
+  }
+
+  prefs.putInt("pCount", phoneCount);
+  for (int i = 0; i < phoneCount; i++) {
+    prefs.putString(("ph" + String(i)).c_str(), phones[i]);
+  }
+
+  prefs.end();
+}
+
+void loadConfig() {
+  prefs.begin("config", true);
+
+  thresholdCount = prefs.getInt("tCount", 0);
+  for (int i = 0; i < thresholdCount; i++) {
+    thresholds[i].sub = prefs.getInt(("sub" + String(i)).c_str());
+    thresholds[i].sensor = prefs.getInt(("sen" + String(i)).c_str());
+    thresholds[i].upper = prefs.getFloat(("up" + String(i)).c_str());
+    thresholds[i].lower = prefs.getFloat(("low" + String(i)).c_str());
+    thresholds[i].key = prefs.getString(("key" + String(i)).c_str());
+    thresholds[i].unit = prefs.getString(("unit" + String(i)).c_str());
+  }
+
+  phoneCount = prefs.getInt("pCount", 0);
+  for (int i = 0; i < phoneCount; i++) {
+    phones[i] = prefs.getString(("ph" + String(i)).c_str());
+  }
+
+  prefs.end();
+}
+
+void checkThresholdsAndAlert() {
+
+  if (thresholdCount == 0 || phoneCount == 0) return;
+
+  uint32_t now = millis();
+
+  for (int i = 0; i < thresholdCount; i++) {
+
+    int sub = thresholds[i].sub;
+    int sensor = thresholds[i].sensor;
+
+    if (sub < 1 || sub > MAX_NODES) continue;
+    if (sensor < 0 || sensor >= 6) continue;
+    if (nodes[sub].lastSeenMs == 0) continue;
+
+    float value = nodes[sub].last.v[sensor];
+
+    bool outOfRange = (value > thresholds[i].upper || value < thresholds[i].lower);
+
+    if (outOfRange) {
+
+      // 🔥 cooldown protection
+      if (!alertActive[sub][sensor] || (now - lastAlertTime[sub][sensor] > ALERT_COOLDOWN_MS)) {
+
+        alertActive[sub][sensor] = true;
+        lastAlertTime[sub][sensor] = now;
+
+        String level = (value > thresholds[i].upper) ? "HIGH" : "LOW";
+
+        // 🔥 build ONE clean message
+        String msg = "ALERT:\n";
+        msg += thresholds[i].key;
+        msg += ": ";
+        msg += String(value, 1);
+        msg += thresholds[i].unit;
+        msg += " (";
+        msg += level;
+        msg += ")";
+
+        // 🔥 send to all phones
+        for (int p = 0; p < phoneCount; p++) {
+          enqueueSMS(phones[p], msg);
+        }
+      }
+
+    } else {
+      // reset when back to normal
+      alertActive[sub][sensor] = false;
+    }
+  }
+}
+
+// ---------- SMS STATE MACHINE ----------
+enum SMSState {
+  SMS_IDLE,
+  SMS_WAIT_TEXT_MODE,
+  SMS_WAIT_PROMPT,
+  SMS_WAIT_DONE
+};
+
+SMSState smsState = SMS_IDLE;
+
+SMSItem currentSMS;
+uint32_t smsTimer = 0;
+
+void processSMS() {
+
+  switch (smsState) {
+
+    case SMS_IDLE:
+      if (smsHead != smsTail && millis() - lastSMSSent > 5000) {
+        currentSMS = smsQueue[smsHead];
+        smsHead = (smsHead + 1) % SMS_QUEUE_SIZE;
+
+        sim800.println("AT+CMGF=1"); // text mode
+        smsTimer = millis();
+        smsState = SMS_WAIT_TEXT_MODE;
+      }
+      break;
+
+    case SMS_WAIT_TEXT_MODE:
+      if (millis() - smsTimer > 500) {
+        sim800.print("AT+CMGS=\"");
+        sim800.print(currentSMS.number);
+        sim800.println("\"");
+
+        smsTimer = millis();
+        smsState = SMS_WAIT_PROMPT;
+      }
+      break;
+
+    case SMS_WAIT_PROMPT:
+      if (millis() - smsTimer > 500) {
+        sim800.print(currentSMS.message);
+        sim800.write(26); // CTRL+Z
+
+        smsTimer = millis();
+        smsState = SMS_WAIT_DONE;
+      }
+      break;
+
+    case SMS_WAIT_DONE:
+      if (millis() - smsTimer > 4000) {
+        Serial.println("📨 SMS sent (non-blocking)");
+        lastSMSSent = millis();
+        smsState = SMS_IDLE;
+      }
+      break;
+  }
+}
+
 void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(STATUS_LED, OUTPUT);
@@ -466,6 +765,9 @@ void setup() {
   // Initialization finished
   digitalWrite(STATUS_LED, LOW);
 
+  loadConfig();
+Serial.printf("📂 Loaded config: %d thresholds, %d phones\n", thresholdCount, phoneCount);
+
   // Sync time from SIM (best-effort)
   epochAtSync = getEpochFromSIM800L();
   millisAtSync = millis();
@@ -475,16 +777,34 @@ void setup() {
 
 void loop() {
   if (WiFi.status() != WL_CONNECTED) {
-    // try reconnect quickly
-    connectWiFi();
+    if (millis() - lastWifiAttempt > WIFI_RETRY_INTERVAL) {
+      lastWifiAttempt = millis();
+      Serial.println("🔄 Reconnecting WiFi...");
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
   }
   if (!mqtt.connected()) {
-    connectAWS();
+    if (WiFi.status() == WL_CONNECTED) {
+      connectAWS();
+    }
   }
   mqtt.loop();
+  processSMS();
+
+  if (millis() - lastConfigRequest > CONFIG_REFRESH_INTERVAL) {
+  lastConfigRequest = millis();
+
+    delay(200); // ✅ small buffer
+
+    mqtt.publish(REQUEST_TOPIC, "{\"machine_id\":\"M2\"}");
+    Serial.println("🔄 Requested config refresh");
+  }
 
   // Read data from M1
   uartReadLoop();
+
+  checkThresholdsAndAlert(); //always run 
+  
 
   // Mark offline
   uint32_t now = millis();
@@ -510,7 +830,7 @@ void loop() {
     bool ok = mqtt.publish(AWS_TOPIC, payload.c_str());
     if (ok) {
       Serial.println("☁️ Published batch");
-      publishSignal();
+      publishSignal();      
       replayQueueIfAny(); // try to drain backlog
     } else {
       Serial.println("❌ Publish failed -> queued to SD");
